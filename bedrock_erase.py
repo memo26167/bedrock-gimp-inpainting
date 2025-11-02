@@ -5,14 +5,14 @@ import os
 import sys
 import tempfile
 import subprocess
+import json
 
 import gi
 gi.require_version('Gimp', '3.0')
-from gi.repository import Gimp, GLib, GObject  # minimal at import time
+from gi.repository import Gimp, GLib
 
 def _(m): return GLib.dgettext(None, m)
 
-# ---- Defaults you can tweak ----
 DEFAULT_PYTHON = "/home/memo/Proyectos/gimp2.10-plugins/inpainting_bedrock/.venv/bin/python"
 DEFAULT_HELPER = "/home/memo/Proyectos/gimp2.10-plugins/inpainting_bedrock/src/bedrock_inpaint.py"
 DEFAULT_MODEL  = "us.stability.stable-image-erase-object-v1:0"
@@ -20,9 +20,7 @@ DEFAULT_PROFILE= "genai"
 DEFAULT_CONFIG = "/home/memo/.aws/config"
 
 class BedrockErase(Gimp.PlugIn):
-    # Silence “set_i18n()” warning
     def set_i18n(self, procedure): return False
-
     def do_query_procedures(self):
         return ["python-fu-bedrock-erase"]
 
@@ -34,7 +32,7 @@ class BedrockErase(Gimp.PlugIn):
                                _("Sends base + mask to Bedrock and imports the result."),
                                name)
         proc.set_attribution("You", "You", "2025")
-        proc.set_menu_label(_("Erase with Bedrock BY MEMO SI SEÑORES"))
+        proc.set_menu_label(_("Erase with Bedrock"))
         proc.add_menu_path("<Image>/Filters/AI")
         return proc
 
@@ -44,7 +42,6 @@ class BedrockErase(Gimp.PlugIn):
             return procedure.new_return_values(Gimp.PDBStatusType.CALLING_ERROR, err)
         mask_layer = drawables[0]
 
-        # Collect parameters
         helper_path = DEFAULT_HELPER
         model_id    = DEFAULT_MODEL
         prompt      = ""
@@ -52,8 +49,13 @@ class BedrockErase(Gimp.PlugIn):
         aws_profile = DEFAULT_PROFILE
         aws_config  = DEFAULT_CONFIG
 
+        # Defaults for auto-crop UX
+        auto_crop   = True
+        pad_px      = 96
+        min_side    = 512
+        show_logs   = True
+
         if run_mode == Gimp.RunMode.INTERACTIVE:
-            # Build a tiny Gtk dialog to get values
             try:
                 gi.require_version('GimpUi', '3.0')
                 from gi.repository import GimpUi
@@ -95,6 +97,32 @@ class BedrockErase(Gimp.PlugIn):
                 e_cfg    = add_row(r, _("AWS config file (optional)"), DEFAULT_CONFIG)
                 r+=1
 
+                # Auto-crop options
+                chk_auto = Gtk.CheckButton(label=_("Auto-crop to mask bbox"))
+                chk_auto.set_active(True)
+                grid.attach(chk_auto, 0, r, 2, 1)
+                r+=1
+
+                adj_pad = Gtk.Adjustment(
+                    value=pad_px, lower=0, upper=4096,
+                    step_increment=8, page_increment=32, page_size=0)
+                spin_pad = Gtk.SpinButton(adjustment=adj_pad)
+                adj_min = Gtk.Adjustment(
+                    value=min_side, lower=64, upper=8192,
+                    step_increment=64, page_increment=256, page_size=0)
+                spin_min = Gtk.SpinButton(adjustment=adj_min)
+                grid.attach(Gtk.Label(label=_("Padding (px)"), xalign=0), 0, r, 1, 1)
+                grid.attach(spin_pad, 1, r, 1, 1)
+                r+=1
+                grid.attach(Gtk.Label(label=_("Minimum side (px)"), xalign=0), 0, r, 1, 1)
+                grid.attach(spin_min, 1, r, 1, 1)
+                r+=1
+
+                chk_logs = Gtk.CheckButton(label=_("Show helper logs after run"))
+                chk_logs.set_active(True)
+                grid.attach(chk_logs, 0, r, 2, 1)
+                r+=1
+
                 grid.show_all()
                 resp = dialog.run()
                 if resp != Gtk.ResponseType.OK:
@@ -108,12 +136,15 @@ class BedrockErase(Gimp.PlugIn):
                 neg_prompt  = e_neg.get_text()
                 aws_profile = e_prof.get_text()
                 aws_config  = e_cfg.get_text()
+                auto_crop   = chk_auto.get_active()
+                pad_px      = int(spin_pad.get_value())
+                min_side    = int(spin_min.get_value())
+                show_logs   = chk_logs.get_active()
                 dialog.destroy()
             except Exception as e:
                 err = GLib.Error.new_literal(Gimp.PlugIn.error_quark(), _("UI error: {}").format(e), 0)
                 return procedure.new_return_values(Gimp.PDBStatusType.EXECUTION_ERROR, err)
 
-        # Validate helper
         if not os.path.isfile(helper_path):
             err = GLib.Error.new_literal(Gimp.PlugIn.error_quark(),
                                          _("Helper not found: {}").format(helper_path), 0)
@@ -140,22 +171,25 @@ class BedrockErase(Gimp.PlugIn):
                                          _("No visible base layer found below mask."), 0)
             return procedure.new_return_values(Gimp.PDBStatusType.EXECUTION_ERROR, err)
 
-        # Temp files
         tmpdir   = tempfile.mkdtemp(prefix="gimp_bedrock_")
         base_png = os.path.join(tmpdir, "base.png")
         mask_png = os.path.join(tmpdir, "mask.png")
         out_png  = os.path.join(tmpdir, "out.png")
+        meta_json= os.path.join(tmpdir, "meta.json")
 
         try:
-            # Export via GEGL
-            gi.require_version('Gegl', '0.4'); from gi.repository import Gegl  # noqa: E702
+            gi.require_version('Gegl', '0.4')
+            from gi.repository import Gegl
             self._export_drawable_as_png(Gegl, base_layer, base_png)
             self._export_drawable_as_png(Gegl, mask_layer, mask_png)
 
-            # Build helper cmd
             cmd = [python_exe, helper_path,
                    "--image", base_png, "--mask", mask_png, "--out", out_png,
-                   "--model-id", model_id]
+                   "--model-id", model_id,
+                   "--meta-out", meta_json]
+
+            if auto_crop:
+                cmd += ["--auto-crop", "--pad", str(pad_px), "--min-side", str(min_side)]
             if prompt.strip():
                 cmd += ["--prompt", prompt]
             if neg_prompt.strip():
@@ -165,19 +199,44 @@ class BedrockErase(Gimp.PlugIn):
             if aws_config.strip():
                 cmd += ["--aws-config", aws_config]
 
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # Make helper logs stream line-by-line
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, bufsize=1, env=env
+            )
             stdout, stderr = proc.communicate()
+
+            # Always show logs if the user asked for it
+            if show_logs:
+                self._show_text_log(_("Bedrock helper logs"),
+                                    "COMMAND:\n{}\n\nSTDOUT:\n{}\n\nSTDERR:\n{}".format(
+                                        " ".join(cmd), stdout or "", stderr or "")
+                                    )
+            # For some reason, these print are not being logged
+            print("=== bedrock helper: COMMAND ===")
+            print(" ".join(cmd))
+            print("=== bedrock helper: STDOUT ===")
+            print(stdout, end="")
+            print("=== bedrock helper: STDERR ===", file=sys.stderr)
+            print(stderr, end="", file=sys.stderr)
+
             if proc.returncode != 0 or not os.path.isfile(out_png):
                 msg = _("Helper failed.\nSTDOUT:\n{}\n\nSTDERR:\n{}").format(
-                    stdout.decode("utf-8","ignore"), stderr.decode("utf-8","ignore"))
+                    stdout or "", stderr or "")
+                Gimp.message(msg + "\n" + (stderr[-800:] if stderr else ""))
                 err = GLib.Error.new_literal(Gimp.PlugIn.error_quark(), msg, 0)
                 return procedure.new_return_values(Gimp.PDBStatusType.EXECUTION_ERROR, err)
 
             # Import result as new layer
             pdb = Gimp.get_pdb()
             inserted = False
+            lyr = None
             if pdb.procedure_exists("gimp-file-load-layer"):
-                gi.require_version('Gio', '2.0'); from gi.repository import Gio  # noqa: E702
+                gi.require_version('Gio', '2.0')
+                from gi.repository import Gio
                 p = pdb.lookup_procedure("gimp-file-load-layer")
                 cfg = p.create_config()
                 cfg.set_property("run-mode", Gimp.RunMode.NONINTERACTIVE)
@@ -194,6 +253,19 @@ class BedrockErase(Gimp.PlugIn):
             if not inserted:
                 lyr = self._import_png_with_gegl(Gegl, image, out_png, "Bedrock Erase Result")
                 image.insert_layer(lyr, None, 0)
+
+            # Position layer using meta crop offset (if any)
+            try:
+                if os.path.isfile(meta_json):
+                    with open(meta_json, "r", encoding="utf-8") as f:
+                        meta = json.load(f)
+                    crop = meta.get("crop")
+                    if crop and lyr:
+                        x, y = int(crop.get("x", 0)), int(crop.get("y", 0))
+                        lyr.set_offsets(x, y)
+            except Exception as _e:
+                # non-fatal; leave at 0,0
+                pass
 
             Gimp.displays_flush()
             return procedure.new_return_values(Gimp.PDBStatusType.SUCCESS, GLib.Error())
@@ -226,5 +298,34 @@ class BedrockErase(Gimp.PlugIn):
             image, outbuf, layer_name, rect.width, rect.height,
             image.get_base_type(), 100.0, Gimp.LayerMode.NORMAL
         )
+
+    # Tiny log viewer
+    def _show_text_log(self, title, text):
+        try:
+            gi.require_version('Gtk', '3.0')
+            from gi.repository import Gtk
+            dlg = Gtk.MessageDialog(
+                transient_for=None,
+                flags=0,
+                message_type=Gtk.MessageType.INFO,
+                buttons=Gtk.ButtonsType.OK,
+                text=title
+            )
+            dlg.format_secondary_text("")
+            sw = Gtk.ScrolledWindow()
+            sw.set_min_content_width(640)
+            sw.set_min_content_height(320)
+            tv = Gtk.TextView()
+            tv.get_buffer().set_text(text)
+            tv.set_editable(False)
+            sw.add(tv)
+            box = dlg.get_content_area()
+            box.pack_end(sw, True, True, 0)
+            box.show_all()
+            dlg.run()
+            dlg.destroy()
+        except Exception:
+            # Fallback: also emit to GIMP message area
+            Gimp.message(text)
 
 Gimp.main(BedrockErase.__gtype__, sys.argv)
