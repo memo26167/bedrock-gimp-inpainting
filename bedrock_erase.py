@@ -80,13 +80,20 @@ class BedrockErase(Gimp.PlugIn):
                     return entry
 
                 r = 0
-                e_py = add_row(r, _("Python interpreter"), DEFAULT_PYTHON); r += 1
-                e_helper = add_row(r, _("Helper path"), DEFAULT_HELPER); r+=1
-                e_model  = add_row(r, _("Model ID"), DEFAULT_MODEL); r+=1
-                e_prompt = add_row(r, _("Prompt (optional)"), ""); r+=1
-                e_neg    = add_row(r, _("Negative prompt (optional)"), ""); r+=1
-                e_prof   = add_row(r, _("AWS profile (optional)"), DEFAULT_PROFILE); r+=1
-                e_cfg    = add_row(r, _("AWS config file (optional)"), DEFAULT_CONFIG); r+=1
+                e_py = add_row(r, _("Python interpreter"), DEFAULT_PYTHON)
+                r+=1
+                e_helper = add_row(r, _("Helper path"), DEFAULT_HELPER)
+                r+=1
+                e_model  = add_row(r, _("Model ID"), DEFAULT_MODEL)
+                r+=1
+                e_prompt = add_row(r, _("Prompt (optional)"), "")
+                r+=1
+                e_neg    = add_row(r, _("Negative prompt (optional)"), "")
+                r+=1
+                e_prof   = add_row(r, _("AWS profile (optional)"), DEFAULT_PROFILE)
+                r+=1
+                e_cfg    = add_row(r, _("AWS config file (optional)"), DEFAULT_CONFIG)
+                r+=1
 
                 grid.show_all()
                 resp = dialog.run()
@@ -149,10 +156,14 @@ class BedrockErase(Gimp.PlugIn):
             cmd = [python_exe, helper_path,
                    "--image", base_png, "--mask", mask_png, "--out", out_png,
                    "--model-id", model_id]
-            if prompt.strip():     cmd += ["--prompt", prompt]
-            if neg_prompt.strip(): cmd += ["--negative-prompt", neg_prompt]
-            if aws_profile.strip(): cmd += ["--aws-profile", aws_profile]
-            if aws_config.strip():  cmd += ["--aws-config", aws_config]
+            if prompt.strip():
+                cmd += ["--prompt", prompt]
+            if neg_prompt.strip():
+                cmd += ["--negative-prompt", neg_prompt]
+            if aws_profile.strip():
+                cmd += ["--aws-profile", aws_profile]
+            if aws_config.strip():
+                cmd += ["--aws-config", aws_config]
 
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             stdout, stderr = proc.communicate()
